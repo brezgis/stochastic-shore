@@ -27,6 +27,10 @@ python3 -m http.server 8000
 
 Then open the printed URL. Everything is plain HTML, Canvas 2D, and ES modules.
 
+Sprites: the PNGs in `assets/` are the masters; the page loads WebP derivatives
+from `assets/sm/` (canvas) and `assets/hd/` (zoom overlays). After adding or
+changing a sprite, run `python3 tools/build_sprites.py` (needs Pillow).
+
 ## Credits & licensing
 
 - **Code** is free to read and reuse under the [MIT License](LICENSE).

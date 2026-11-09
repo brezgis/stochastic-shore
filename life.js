@@ -246,6 +246,9 @@ let getShoreline = () => [];
 let onWake = null;         // optional (x,y,t) callback when a water creature swims
 let onStep = null;         // optional (x,y,t) callback when a land critter steps on sand
 const images = {};         // key -> HTMLImageElement (loaded)
+const loading = new Set(); // keys whose image is in flight
+const failed = new Set();  // keys whose image could not load
+let assetBase = './assets/';
 let items = [];
 let creatures = [];
 let itemTarget = 7;
@@ -285,9 +288,34 @@ const biasedTarget = (min, max, exp) => Math.round(min + (max - min) * Math.pow(
 // Triangular noise in [-spread, spread], dense in the middle (a cheap bell shape).
 const triOffset = (spread) => (Math.random() + Math.random() - 1) * spread;
 
+// Sprites load on demand, the first time something of that kind washes up or
+// wanders in, so the page doesn't pull ~140 images before the beach comes alive.
+// Until its image arrives an entity is simply held back (no fade, no motion).
+function ensureImage(def) {
+  const key = def.key;
+  if (images[key] || loading.has(key) || failed.has(key)) return;
+  loading.add(key);
+  const img = new Image();
+  img.decoding = 'async';
+  img.onload = () => { loading.delete(key); images[key] = img; };
+  img.onerror = () => { loading.delete(key); failed.add(key); };
+  img.src = assetBase + 'sm/' + key + '.webp';
+}
+
+// Full-size art for the click-to-zoom overlays (held shell, catch, gull head).
+export const hdUrl = (name) => assetBase + 'hd/' + name + '.webp';
+const prefetched = new Set();
+export function prefetchHd(name) {
+  if (prefetched.has(name)) return;
+  prefetched.add(name);
+  const img = new Image();
+  img.decoding = 'async';
+  img.src = hdUrl(name);
+}
+
 // keep: optional predicate — only entries it accepts stay in the pool.
 function pickWeighted(list, keep) {
-  const pool = keep ? list.filter(keep) : list;
+  const pool = list.filter((e) => !failed.has(e.key) && (!keep || keep(e)));
   if (!pool.length) return null;
   let total = 0;
   for (const e of pool) total += e.weight;
@@ -377,6 +405,8 @@ function sandPoint(def) {
 }
 
 function spawnItem(def, instant) {
+  ensureImage(def);
+  if (def.shell) prefetchHd(def.key);  // so picking it up zooms in instantly
   // Items rest anywhere on the visible sand, spread across the beach.
   let pos;
   for (let tries = 0; tries < 10; tries++) {
@@ -408,6 +438,10 @@ function reclaimItem() {
 function updateItems(dt) {
   for (const it of items) {
     if (it.held) continue;  // a held shell is frozen until put down
+    if (!images[it.def.key]) {
+      if (failed.has(it.def.key)) { it.state = 'leaving'; it.alpha = 0; }
+      continue;             // still loading: wait before fading in
+    }
     if (it.state === 'arriving') {
       it.alpha = Math.min(1, it.alpha + dt / LIFE.fadeIn);
       if (it.alpha >= 1) it.state = 'resting';
@@ -415,7 +449,10 @@ function updateItems(dt) {
       it.alpha -= dt / (it.fastLeave ? 0.5 : LIFE.fadeOut);
     }
   }
-  items = items.filter((it) => it.held || it.alpha > 0.01);
+  // Only departing things are culled by alpha. (A newcomer's first fade step is
+  // dt/fadeIn ~ 0.006 at 60fps, under the cutoff, so an alpha-only test would
+  // delete every arrival on its first frame.)
+  items = items.filter((it) => it.held || it.state !== 'leaving' || it.alpha > 0.01);
 
   tItemSpawn -= dt;
   if (tItemSpawn <= 0) {
@@ -458,6 +495,7 @@ function spawnCreature() {
   const def = pickWeighted(CREATURES, (e) =>
     !(e.solo && creatures.some((c) => c.def.key === e.key && c.state !== 'leaving')));
   if (!def) return;
+  ensureImage(def);
   const prof = PROFILES[def.profile];
   const y = rand(H * 0.12, H * 0.88);
   const e = edgeAt(y);
@@ -481,6 +519,10 @@ function spawnCreature() {
 function updateCreatures(dt, t) {
   for (const c of creatures) {
     if (c.dragging) continue;  // held by the cursor: no AI, no aging
+    if (!images[c.def.key]) {
+      if (failed.has(c.def.key)) { c.state = 'leaving'; c.alpha = 0; }
+      continue;                // still loading: wait before appearing
+    }
     c.age += dt;
 
     if (c.state === 'arriving') {
@@ -539,7 +581,7 @@ function updateCreatures(dt, t) {
       }
     }
   }
-  creatures = creatures.filter((c) => c.alpha > 0.01);
+  creatures = creatures.filter((c) => c.state !== 'leaving' || c.alpha > 0.01);
 
   // population management
   tCreatureSpawn -= dt;
@@ -562,12 +604,34 @@ function dayFilter(palette) {
   if (!palette) return 'none';
   const b = clamp(palette.brightness, 0.5, 1.12);
   const s = clamp(palette.saturation, 0.7, 1.1);
-  return `brightness(${b.toFixed(3)}) saturate(${s.toFixed(3)})`;
+  // 2 decimals: steps of 1% are invisible, and they let tinted sprites be cached.
+  return `brightness(${b.toFixed(2)}) saturate(${s.toFixed(2)})`;
+}
+
+// Canvas filters are expensive to apply per draw, every frame. The day/night
+// filter only drifts with the clock, so each sprite keeps a pre-filtered copy
+// that is rebuilt only when the (quantized) filter string changes.
+const tinted = new Map();  // img -> { filter, canvas }
+function tintedSprite(img, filter) {
+  if (filter === 'none') return img;
+  let e = tinted.get(img);
+  if (e && e.filter === filter) return e.canvas;
+  if (!e) {
+    const canvas = document.createElement('canvas');
+    canvas.width = img.naturalWidth; canvas.height = img.naturalHeight;
+    e = { filter: '', canvas, g: canvas.getContext('2d') };
+    tinted.set(img, e);
+  }
+  e.g.clearRect(0, 0, e.canvas.width, e.canvas.height);
+  e.g.filter = filter;
+  e.g.drawImage(img, 0, 0);
+  e.g.filter = 'none';
+  e.filter = filter;
+  return e.canvas;
 }
 
 function drawShadow(g, sx, sy, w, alpha, nightFactor) {
   g.save();
-  g.filter = 'none';
   g.globalAlpha = alpha * (0.22 + 0.12 * nightFactor);
   g.fillStyle = '#0a1418';
   g.beginPath();
@@ -579,11 +643,10 @@ function drawShadow(g, sx, sy, w, alpha, nightFactor) {
 function drawSprite(g, img, sx, sy, w, h, anchorBottom, flip, rot, alpha, filter) {
   g.save();
   g.globalAlpha = alpha;
-  g.filter = filter;
   g.translate(sx, anchorBottom ? sy - h / 2 : sy);
   if (rot) g.rotate(rot);
   if (flip) g.scale(-1, 1);
-  g.drawImage(img, -w / 2, -h / 2, w, h);
+  g.drawImage(tintedSprite(img, filter), -w / 2, -h / 2, w, h);
   g.restore();
 }
 
@@ -659,19 +722,7 @@ export function initLife(opts) {
   getShoreline = opts.getShoreline;
   onWake = opts.onWake || null;
   onStep = opts.onStep || null;
-  const base = opts.assetBase || './assets/';
-
-  const all = [...ITEMS, ...CREATURES];
-  let loaded = 0;
-  for (const def of all) {
-    const img = new Image();
-    img.onload = () => {
-      images[def.key] = img;
-      if (++loaded === all.length) seedInitial();
-    };
-    img.onerror = () => { if (++loaded === all.length) seedInitial(); };
-    img.src = base + def.file;
-  }
+  assetBase = opts.assetBase || './assets/';
 
   itemTarget = biasedTarget(LIFE.itemMin, LIFE.itemMax, LIFE.itemSkew);
   creatureTarget = biasedTarget(LIFE.creatureMin, LIFE.creatureMax, LIFE.creatureSkew);
@@ -681,6 +732,7 @@ export function initLife(opts) {
   // trickle take over only after that cascade has finished.
   tItemSpawn = 9;
   tCreatureSpawn = 11;
+  seedInitial();
 }
 
 function seedInitial() {

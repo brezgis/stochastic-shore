@@ -170,7 +170,8 @@
       <span class="title">stochastic shore</span><span class="meta" id="meta"></span>
     </div>
     <button id="sound" aria-pressed="false">♪ sound: off</button>
-    <audio id="ambience" src="./audio/ambience.mp3" loop preload="auto"></audio>
+    <!-- 2.3 MB: only fetched once sound is switched on -->
+    <audio id="ambience" src="./audio/ambience.mp3" loop preload="none"></audio>
 
     <div id="shell-stage" hidden>
       <div id="shell-holder">

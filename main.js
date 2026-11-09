@@ -1,4 +1,4 @@
-import { initLife, updateAndDrawLife, pickAt, rebalanceByClass } from "./life.js";
+import { initLife, updateAndDrawLife, pickAt, rebalanceByClass, hdUrl, prefetchHd } from "./life.js";
 import { nextStation } from "./stations.js";
 
 const canvas = document.getElementById("shore");
@@ -118,7 +118,7 @@ function startHold() {
   ref.held = true;
   holding = { ref, rect, station };
 
-  shellImg.src = "./assets/" + ref.def.key + ".png";
+  shellImg.src = hdUrl(ref.def.key);
   shellStage.hidden = false;
   requestAnimationFrame(() => {
     shellHolder.style.transition = "none";
@@ -202,6 +202,9 @@ const SQUAWKS = ["SQUAWK!", "SKRAAAW!", "AWK! AWK! AWK!", "SCREEEE!", "MINE! MIN
 const pickArr = (a) => a[Math.floor(Math.random() * a.length)];
 
 function onGullClicked(ref, px, py) {
+  // choose the head now and fetch it while the dialog is up
+  if (!ref.gull) ref.gull = { head: pickArr(GULL_HEADS), squawk: pickArr(SQUAWKS) };
+  prefetchHd(ref.gull.head.file.replace(/\.png$/, ""));
   openXP(
     { title: "Seagull", icon: "warn", html: "Are you sure?" },
     px, py,
@@ -215,7 +218,7 @@ function showGull(ref) {
   const { head, squawk } = ref.gull;
   gullActive = true;
 
-  gullImg.src = "./assets/" + head.file;
+  gullImg.src = hdUrl(head.file.replace(/\.png$/, ""));
   // right-facing heads peek in from the LEFT edge; left-facing from the RIGHT
   const fromLeft = head.face === "right";
   gullStage.hidden = false;
@@ -558,7 +561,9 @@ scene.height = RENDER_H;
 const ctx = scene.getContext("2d", { willReadFrequently: true });
 
 const base = new Image();
-base.src = "./shore/base_beach.png";
+// Pre-sampled to exactly RENDER_W x RENDER_H (nearest-neighbour from
+// base_beach.png, the 1672px master), lossless: same pixels, 1/7 the bytes.
+base.src = "./shore/base_beach_640.webp";
 
 // -----------------------------
 // TWEAKABLE SETTINGS
@@ -650,6 +655,8 @@ let basePixels = null;
 // Reusable per-frame pixel buffer: the water passes all write into this one
 // buffer (one canvas readback avoided per pass), then it's blitted once.
 let frameBuf = null;
+// 1 where the untouched base image is water (isWaterPixel), per internal pixel.
+let baseWater = null;
 let nightTwinkles = [];
 let clickRipples = [];   // cosmetic ripples where you click the water
 let fishingRings = [];   // persistent catchable "bites" floating on the water
@@ -673,7 +680,7 @@ base.onerror = () => {
   screen.fillStyle = "#9fb6c0";
   screen.font = "16px ui-serif, Georgia, serif";
   screen.fillText("the shore failed to load — refresh to try again", 24, 40);
-  console.error("stochastic-shore: could not load ./shore/base_beach.png");
+  console.error("stochastic-shore: could not load ./shore/base_beach_640.webp");
 };
 base.onload = () => {
   prepareBase();
@@ -696,6 +703,11 @@ function prepareBase() {
 
   basePixels = ctx.getImageData(0, 0, RENDER_W, RENDER_H);
   frameBuf = ctx.createImageData(RENDER_W, RENDER_H);
+  baseWater = new Uint8Array(RENDER_W * RENDER_H);
+  const bp = basePixels.data;
+  for (let p = 0; p < baseWater.length; p++) {
+    baseWater[p] = isWaterPixel(bp[p * 4], bp[p * 4 + 1], bp[p * 4 + 2]) ? 1 : 0;
+  }
   shoreline = detectShoreline(basePixels);
   shoreline = smoothLine(shoreline, 10);
 }
@@ -769,12 +781,13 @@ function loop(ms) {
   drawSandMarks(t);
 
   let palette = null;
+  let graded = null;   // the scene's pixels as of the grade (saves a readback)
   if (SETTINGS.enableDayNight) {
     palette = getInterpolatedPalette(dayTime);
-    applyTimeOfDayGrade(dayTime, palette);
+    graded = applyTimeOfDayGrade(dayTime, palette);
     updateClockHud(dayTime);
   }
-  if (SETTINGS.drawSandSparkle) drawSandSparkle(t, dayTime);
+  if (SETTINGS.drawSandSparkle) drawSandSparkle(t, dayTime, graded);
 
   const atmosphere = getAtmosphere(dayTime);
   if (SETTINGS.drawMoonPath) drawMoonPath(t, atmosphere.nightFactor);
@@ -845,43 +858,83 @@ function drawToScreen() {
 // WATER MOVEMENT / SPARKLE
 // -----------------------------
 
+// Per-frame trig tables. Every wave term here is sin(ax*x + ay*y + c·t), which
+// angle addition splits into a per-column part and a per-row part:
+//   sin(X + Y) = sin X · cos Y + cos X · sin Y
+// so the inner pixel loop multiplies table entries instead of calling Math.sin
+// ~750k times a frame. (Same values to ~1e-15; the picture is unchanged.)
+const TAB_W = RENDER_W, TAB_H = RENDER_H;
+const wmS1 = new Float64Array(TAB_W), wmC1 = new Float64Array(TAB_W);
+const wmS2 = new Float64Array(TAB_W), wmC2 = new Float64Array(TAB_W);
+const wmSV1 = new Float64Array(TAB_W), wmCV1 = new Float64Array(TAB_W);
+const wmSV2 = new Float64Array(TAB_W), wmCV2 = new Float64Array(TAB_W);
+const wmB3 = new Float64Array(TAB_W + TAB_H);
+// Row halves never depend on time: build them once.
+const wmRowS1 = new Float64Array(TAB_H), wmRowC1 = new Float64Array(TAB_H);
+const wmRowS2 = new Float64Array(TAB_H), wmRowC2 = new Float64Array(TAB_H);
+const wmRowSV1 = new Float64Array(TAB_H), wmRowCV1 = new Float64Array(TAB_H);
+const wmRowSV2 = new Float64Array(TAB_H), wmRowCV2 = new Float64Array(TAB_H);
+for (let y = 0; y < TAB_H; y++) {
+  wmRowS1[y] = Math.sin(y * 0.075);   wmRowC1[y] = Math.cos(y * 0.075);
+  wmRowS2[y] = Math.sin(-y * 0.026);  wmRowC2[y] = Math.cos(-y * 0.026);
+  wmRowSV1[y] = Math.sin(y * 0.155);  wmRowCV1[y] = Math.cos(y * 0.155);
+  wmRowSV2[y] = Math.sin(-y * 0.132); wmRowCV2[y] = Math.cos(-y * 0.132);
+}
+
 function drawWaterMotion(pixels, t) {
   const speed = SETTINGS.waterMotionSpeed;
+  const alpha = SETTINGS.waterMotionAlpha;
+  const causticAlpha = SETTINGS.causticAlpha;
+
+  for (let x = 0; x < TAB_W; x++) {
+    const a1 = x * 0.035 + t * speed * 2.8;
+    const a2 = x * 0.082 - t * speed * 1.7;
+    const v1 = x * 0.105 + t * speed * 4.6;
+    const v2 = x * 0.062 - t * speed * 3.2;
+    wmS1[x] = Math.sin(a1);  wmC1[x] = Math.cos(a1);
+    wmS2[x] = Math.sin(a2);  wmC2[x] = Math.cos(a2);
+    wmSV1[x] = Math.sin(v1); wmCV1[x] = Math.cos(v1);
+    wmSV2[x] = Math.sin(v2); wmCV2[x] = Math.cos(v2);
+  }
+  for (let s = 0; s < TAB_W + TAB_H; s++) wmB3[s] = Math.sin(s * 0.025 + t * speed * 2.1);
 
   for (let y = 0; y < RENDER_H; y++) {
     const edge = shoreline[y];
     const startX = Math.max(0, Math.floor(edge + 5));
+    const s1 = wmRowS1[y], c1 = wmRowC1[y], s2 = wmRowS2[y], c2 = wmRowC2[y];
+    const sv1 = wmRowSV1[y], cv1 = wmRowCV1[y], sv2 = wmRowSV2[y], cv2 = wmRowCV2[y];
+    const rowBase = y * RENDER_W;
 
     for (let x = startX; x < RENDER_W; x++) {
-      const i = (y * RENDER_W + x) * 4;
-      const r = pixels[i];
-      const g = pixels[i + 1];
-      const b = pixels[i + 2];
-
-      if (!isWaterPixel(r, g, b)) continue;
+      // frameBuf is a fresh copy of the base when this pass runs, so the
+      // water test can use the mask precomputed from the base image.
+      if (!baseWater[rowBase + x]) continue;
+      const i = (rowBase + x) * 4;
 
       const distFromShore = x - edge;
       const shallowFade = 1 - clamp01(distFromShore / 260);
 
-      const band1 = Math.sin(x * 0.035 + y * 0.075 + t * speed * 2.8);
-      const band2 = Math.sin(x * 0.082 - y * 0.026 - t * speed * 1.7);
-      const band3 = Math.sin((x + y) * 0.025 + t * speed * 2.1);
-
+      const band1 = wmS1[x] * c1 + wmC1[x] * s1;
+      const band2 = wmS2[x] * c2 + wmC2[x] * s2;
+      const band3 = wmB3[x + y];
       const combined = (band1 + band2 * 0.75 + band3 * 0.6) / 2.35;
 
-      const lightAmount = Math.max(0, combined) * SETTINGS.waterMotionAlpha * (0.25 + shallowFade * 0.85);
-      const shadowAmount = Math.max(0, -combined) * SETTINGS.waterMotionAlpha * 0.18;
+      if (combined > 0) {
+        const light = combined * alpha * (0.25 + shallowFade * 0.85);
+        pixels[i]     = pixels[i]     + (166 - pixels[i])     * light;
+        pixels[i + 1] = pixels[i + 1] + (255 - pixels[i + 1]) * light;
+        pixels[i + 2] = pixels[i + 2] + (234 - pixels[i + 2]) * light;
+      } else if (combined < 0) {
+        const keep = 1 - (-combined * alpha * 0.18);
+        pixels[i] *= keep; pixels[i + 1] *= keep; pixels[i + 2] *= keep;
+      }
 
-      tintPixelRaw(pixels, i, [166, 255, 234], lightAmount);
-      darkenPixelRaw(pixels, i, shadowAmount);
-
-      const vein =
-        Math.sin(x * 0.105 + y * 0.155 + t * speed * 4.6) +
-        Math.sin(x * 0.062 - y * 0.132 - t * speed * 3.2);
-
+      const vein = (wmSV1[x] * cv1 + wmCV1[x] * sv1) + (wmSV2[x] * cv2 + wmCV2[x] * sv2);
       if (vein > 1.62) {
-        const caustic = SETTINGS.causticAlpha * shallowFade * (vein - 1.62) * 0.95;
-        tintPixelRaw(pixels, i, [232, 255, 238], caustic);
+        const caustic = clamp01(causticAlpha * shallowFade * (vein - 1.62) * 0.95);
+        pixels[i]     = pixels[i]     + (232 - pixels[i])     * caustic;
+        pixels[i + 1] = pixels[i + 1] + (255 - pixels[i + 1]) * caustic;
+        pixels[i + 2] = pixels[i + 2] + (238 - pixels[i + 2]) * caustic;
       }
     }
   }
@@ -936,6 +989,7 @@ function drawWaterSparkle(t) {
 // SHORE WASH / FOAM
 // -----------------------------
 
+const WET_TINT = [68, 192, 184], WET_GLIMMER = [255, 236, 185];
 function drawWetSandWash(pixels, t) {
   const phase = softLap(t);
 
@@ -957,12 +1011,12 @@ function drawWetSandWash(pixels, t) {
       const waveSoftness = smoothstep(0.0, 1.0, falloff);
       const wet = waveSoftness * (0.18 + phase * 0.18);
 
-      tintPixel(pixels, x, y, [68, 192, 184], wet * 0.45);
+      tintPixel(pixels, x, y, WET_TINT, wet * 0.45);
       darkenPixel(pixels, x, y, wet * 0.16);
 
       if (distFromEdge > 5 && distFromEdge < reach * 0.45) {
         const glimmer = 0.028 * phase * noise01(x * 0.05, y * 0.08, t * 0.7);
-        tintPixel(pixels, x, y, [255, 236, 185], glimmer);
+        tintPixel(pixels, x, y, WET_GLIMMER, glimmer);
       }
     }
   }
@@ -1028,57 +1082,56 @@ function drawFoamEdge(t) {
 // DAY / NIGHT COLOR GRADING
 // -----------------------------
 
+// Returns the graded pixel array (still current after the putImageData), so
+// later passes can test colours without a second canvas readback.
 function applyTimeOfDayGrade(dayTime, precomputed) {
   const palette = precomputed || getInterpolatedPalette(dayTime);
   const data = ctx.getImageData(0, 0, RENDER_W, RENDER_H);
   const pixels = data.data;
   const strength = SETTINGS.lightingStrength;
 
+  // Per-class tint toward the palette colour.
+  const foam = palette.foam, sand = palette.sand, shallow = palette.shallow, deep = palette.deep;
+  const aFoam = 0.42 * strength, aSand = 0.38 * strength;
+  const aShallow = 0.34 * strength, aDeep = 0.28 * strength;
+
+  // contrast -> saturation -> brightness are all linear, so fold them into one
+  // 3x3 matrix + offset, computed once per frame instead of per pixel.
+  const c = palette.contrast, s = palette.saturation, B = palette.brightness, q = 1 - s;
+  const LR = 0.299, LG = 0.587, LB = 0.114;
+  const m00 = B * (s + q * LR) * c, m01 = B * q * LG * c,       m02 = B * q * LB * c;
+  const m10 = B * q * LR * c,       m11 = B * (s + q * LG) * c, m12 = B * q * LB * c;
+  const m20 = B * q * LR * c,       m21 = B * q * LG * c,       m22 = B * (s + q * LB) * c;
+  const off = 128 * (1 - c);
+  const o0 = B * (s + q * LR + q * LG + q * LB) * off;  // row sums times the contrast offset
+  const o1 = o0, o2 = o0;
+
   for (let y = 0; y < RENDER_H; y++) {
     const edge = shoreline[y];
+    let i = y * RENDER_W * 4;
 
-    for (let x = 0; x < RENDER_W; x++) {
-      const i = (y * RENDER_W + x) * 4;
-      let r = pixels[i];
-      let g = pixels[i + 1];
-      let b = pixels[i + 2];
+    for (let x = 0; x < RENDER_W; x++, i += 4) {
+      let r = pixels[i], g = pixels[i + 1], b = pixels[i + 2];
 
-      const cls = classifyPixel(r, g, b, x, edge);
+      // classify (foam / shallow / deep / sand) and tint toward its colour
+      let tc, ta;
+      if ((r + g + b) / 3 > 222 && Math.abs(r - g) < 22 && Math.abs(g - b) < 28) { tc = foam; ta = aFoam; }
+      else if (g > 105 && b > 95 && b > r * 0.78 && g > r * 0.68) {
+        if (x - edge < 95) { tc = shallow; ta = aShallow; } else { tc = deep; ta = aDeep; }
+      } else { tc = sand; ta = aSand; }
+      r = r + (tc[0] - r) * ta;
+      g = g + (tc[1] - g) * ta;
+      b = b + (tc[2] - b) * ta;
 
-      let targetColor = null;
-      let tintAmount = 0;
-
-      if (cls === "foam") {
-        targetColor = palette.foam;
-        tintAmount = 0.42 * strength;
-      } else if (cls === "sand") {
-        targetColor = palette.sand;
-        tintAmount = 0.38 * strength;
-      } else if (cls === "shallow") {
-        targetColor = palette.shallow;
-        tintAmount = 0.34 * strength;
-      } else if (cls === "deep") {
-        targetColor = palette.deep;
-        tintAmount = 0.28 * strength;
-      }
-
-      if (targetColor) {
-        r = lerp(r, targetColor[0], tintAmount);
-        g = lerp(g, targetColor[1], tintAmount);
-        b = lerp(b, targetColor[2], tintAmount);
-      }
-
-      [r, g, b] = adjustContrast(r, g, b, palette.contrast);
-      [r, g, b] = adjustSaturation(r, g, b, palette.saturation);
-      [r, g, b] = adjustBrightness(r, g, b, palette.brightness);
-
-      pixels[i] = clamp255(r);
-      pixels[i + 1] = clamp255(g);
-      pixels[i + 2] = clamp255(b);
+      // Uint8ClampedArray clamps and rounds on store.
+      pixels[i]     = m00 * r + m01 * g + m02 * b + o0;
+      pixels[i + 1] = m10 * r + m11 * g + m12 * b + o1;
+      pixels[i + 2] = m20 * r + m21 * g + m22 * b + o2;
     }
   }
 
   ctx.putImageData(data, 0, 0);
+  return pixels;
 }
 
 function classifyPixel(r, g, b, x, edge) {
@@ -1233,6 +1286,10 @@ function buildNightTwinkles() {
   }
 }
 
+const owSB = new Float64Array(RENDER_W), owCB = new Float64Array(RENDER_W);
+const owRowS = new Float64Array(RENDER_H), owRowC = new Float64Array(RENDER_H);
+for (let y = 0; y < RENDER_H; y++) { owRowS[y] = Math.sin(y * 0.18); owRowC[y] = Math.cos(y * 0.18); }
+
 function drawOceanWaveBands(pixels, t, dayTime = 0.33) {
   // Subtle open-ocean swells: moving wave bands inside the water, separate
   // from the shoreline foam. They echo the curve of the beach but stay offshore.
@@ -1241,6 +1298,20 @@ function drawOceanWaveBands(pixels, t, dayTime = 0.33) {
   const speed = SETTINGS.oceanWaveSpeed;
   const spacing = SETTINGS.oceanWaveSpacing;
   const width = SETTINGS.oceanWaveWidth;
+  const alpha = SETTINGS.oceanWaveAlpha;
+  const crestW = width / spacing;
+  const trailW = (width * 2.8) / spacing;
+  const drift = t * speed * 42;
+  const crestNight = nightFactor > 0.4 ? 0.55 : 1.0;
+  const crestColor = nightFactor > 0.35 ? [190, 226, 242] : [210, 255, 238];
+  const cr = crestColor[0], cg = crestColor[1], cb = crestColor[2];
+  const farLo = RENDER_W * 0.58, farHi = RENDER_W * 0.86;
+
+  // breakup's sin(y*0.18 + x*0.027 + t*0.72), split by angle addition
+  for (let x = 0; x < RENDER_W; x++) {
+    const a = x * 0.027 + t * 0.72;
+    owSB[x] = Math.sin(a); owCB[x] = Math.cos(a);
+  }
 
   for (let y = 0; y < RENDER_H; y++) {
     const edge = shoreline[y];
@@ -1248,67 +1319,64 @@ function drawOceanWaveBands(pixels, t, dayTime = 0.33) {
     // Keep this away from the lapping/foam edge. This is "actual ocean" motion.
     const startX = Math.max(Math.floor(edge + 38), Math.floor(RENDER_W * 0.42));
 
+    // Curve the bands so they feel like soft swells rather than straight stripes.
+    const curve =
+      Math.sin(y * 0.034 + t * 0.18) * 15 +
+      Math.sin(y * 0.011 - t * 0.11) * 26;
+    const rowBreak = Math.sin(y * 0.041 - t * 0.35);
+    const rs = owRowS[y], rc = owRowC[y];
+
     for (let x = startX; x < RENDER_W; x++) {
-      const i = (y * RENDER_W + x) * 4;
-      const r = pixels[i];
-      const g = pixels[i + 1];
-      const b = pixels[i + 2];
-
-      if (!isWaterPixel(r, g, b)) continue;
-
       const distFromShore = x - edge;
+
+      // Subtracting time makes the swells drift toward shore.
+      const waveCoord = (distFromShore + curve - drift) / spacing;
+      const wrapped = waveCoord - Math.floor(waveCoord);
+      // Past the trailing edge both crest and trough are exactly zero: no-op.
+      if (wrapped >= trailW) continue;
+
+      const i = (y * RENDER_W + x) * 4;
+      const r = pixels[i], g = pixels[i + 1], b = pixels[i + 2];
+      if (!isWaterPixel(r, g, b)) continue;
 
       // Fade in after the shoreline, then fade out in the far/deep water.
       const nearShoreFade = smoothstep(28, 110, distFromShore);
-      const farFade = 1 - smoothstep(RENDER_W * 0.58, RENDER_W * 0.86, distFromShore);
+      const farFade = 1 - smoothstep(farLo, farHi, distFromShore);
       const waterZone = clamp01(nearShoreFade * (0.35 + farFade * 0.65));
 
-      // Curve the bands so they feel like soft swells rather than straight stripes.
-      const curve =
-        Math.sin(y * 0.034 + t * 0.18) * 15 +
-        Math.sin(y * 0.011 - t * 0.11) * 26;
-
-      // Subtracting time makes the swells drift toward shore.
-      const waveCoord = (distFromShore + curve - t * speed * 42) / spacing;
-      const wrapped = waveCoord - Math.floor(waveCoord);
-
-      const crest = 1 - smoothstep(0.0, width / spacing, wrapped);
-      const trailing = 1 - smoothstep(0.0, (width * 2.8) / spacing, wrapped);
+      const crest = 1 - smoothstep(0.0, crestW, wrapped);
+      const trailing = 1 - smoothstep(0.0, trailW, wrapped);
 
       // Break up the bands so they look watery, not like contour-map lines.
-      const breakup =
-        0.68 +
-        0.32 * Math.sin(y * 0.18 + x * 0.027 + t * 0.72) *
-        Math.sin(y * 0.041 - t * 0.35);
+      const breakup = 0.68 + 0.32 * (owSB[x] * rc + owCB[x] * rs) * rowBreak;
 
-      const crestAmount =
-        crest *
-        breakup *
-        waterZone *
-        SETTINGS.oceanWaveAlpha *
-        (nightFactor > 0.4 ? 0.55 : 1.0);
+      const crestAmount = crest * breakup * waterZone * alpha * crestNight;
+      const troughAmount = Math.max(0, trailing - crest) * waterZone * alpha * 0.10;
 
-      const troughAmount =
-        Math.max(0, trailing - crest) *
-        waterZone *
-        SETTINGS.oceanWaveAlpha *
-        0.10;
-
-      const crestColor = nightFactor > 0.35 ? [190, 226, 242] : [210, 255, 238];
-
-      tintPixelRaw(pixels, i, crestColor, crestAmount);
-      darkenPixelRaw(pixels, i, troughAmount);
+      if (crestAmount > 0) {
+        const a = crestAmount > 1 ? 1 : crestAmount;
+        pixels[i]     = pixels[i]     + (cr - pixels[i])     * a;
+        pixels[i + 1] = pixels[i + 1] + (cg - pixels[i + 1]) * a;
+        pixels[i + 2] = pixels[i + 2] + (cb - pixels[i + 2]) * a;
+      }
+      if (troughAmount > 0) {
+        const keep = 1 - (troughAmount > 1 ? 1 : troughAmount);
+        pixels[i] *= keep; pixels[i + 1] *= keep; pixels[i + 2] *= keep;
+      }
 
       // A few tiny bright pixels along crests, strongest in shallower water.
-      const shallow = 1 - clamp01(distFromShore / 230);
-      if (crestAmount > 0.055 && shallow > 0.18 && noise01(x * 0.09, y * 0.13, t * 0.16) > 0.82) {
-        tintPixelRaw(pixels, i, [245, 255, 250], crestAmount * 0.55);
+      if (crestAmount > 0.055) {
+        const shallow = 1 - clamp01(distFromShore / 230);
+        if (shallow > 0.18 && noise01(x * 0.09, y * 0.13, t * 0.16) > 0.82) {
+          tintPixelRaw(pixels, i, CREST_GLINT, crestAmount * 0.55);
+        }
       }
     }
   }
 }
+const CREST_GLINT = [245, 255, 250];
 
-function drawSandSparkle(t, dayTime) {
+function drawSandSparkle(t, dayTime, graded) {
   const atmosphere = getAtmosphere(dayTime);
   const goldenFactor = atmosphere.goldenFactor || 0;
   const nightFactor = atmosphere.nightFactor || 0;
@@ -1327,8 +1395,19 @@ function drawSandSparkle(t, dayTime) {
 
   if (sparkleStrength < 0.012) return;
 
-  // We sample pixels once so we can cheaply test whether each position is sand.
-  const sample = ctx.getImageData(0, 0, RENDER_W, RENDER_H).data;
+  // Color temperature shifts with the light (fixed for the whole frame).
+  let sparkleRgb = "rgba(255, 243, 215, ";   // default pale warm
+  if (goldenFactor > 0.28) {
+    sparkleRgb = "rgba(255, 231, 176, ";     // warmer gold at sunrise/sunset
+  } else if (dayFactor > 0.20) {
+    sparkleRgb = "rgba(250, 246, 230, ";     // pale white in full day
+  } else if (nightFactor > 0.20) {
+    sparkleRgb = "rgba(210, 223, 234, ";     // very faint cool glint
+  }
+
+  // Colours to test whether each position is sand: the grade's output when we
+  // have it (nothing has drawn since), otherwise one readback.
+  const sample = graded || ctx.getImageData(0, 0, RENDER_W, RENDER_H).data;
 
   ctx.save();
 
@@ -1374,16 +1453,6 @@ function drawSandSparkle(t, dayTime) {
       const bandStrength = clamp01(wetEdgeWeight + midSandWeight + dryWeight);
       if (bandStrength < 0.04) continue;
 
-      // Color temperature shifts with the light.
-      let sparkleColor = [255, 243, 215];  // default pale warm
-      if (goldenFactor > 0.28) {
-        sparkleColor = [255, 231, 176];    // warmer gold at sunrise/sunset
-      } else if (dayFactor > 0.20) {
-        sparkleColor = [250, 246, 230];    // pale white in full day
-      } else if (nightFactor > 0.20) {
-        sparkleColor = [210, 223, 234];    // very faint cool glint
-      }
-
       // Placement: denser around wet-edge glints during golden hour,
       // sparser in dry sand so it stays tasteful.
       const drift = 0.5 + 0.5 * Math.sin(t * 1.05 + x * 0.045 + y * 0.07);
@@ -1398,7 +1467,7 @@ function drawSandSparkle(t, dayTime) {
         const alpha = sparkleStrength * bandStrength * (0.36 + drift * 0.64);
 
         // Main glint: tiny horizontal sparkle
-        ctx.fillStyle = `rgba(${sparkleColor[0]}, ${sparkleColor[1]}, ${sparkleColor[2]}, ${alpha})`;
+        ctx.fillStyle = `${sparkleRgb}${alpha})`;
         ctx.fillRect(x, y, 2, 1);
 
         // Wet-edge glints sometimes get a brighter "kiss" pixel.
@@ -1551,6 +1620,7 @@ function spawnFishingRing(t) {
   const x = edgeAtInternal(y) + 40 + Math.random() * 130;
   if (x > RENDER_W - 10) return;
   fishingRings.push({ x, y, bob: Math.random() * Math.PI * 2 });
+  prefetchHd(nextCatch.key);  // a bite is up: get the catch ready
 }
 function fishingRingAt(cssX, cssY) {
   const p = waterPointInternal(cssX, cssY);
@@ -1672,12 +1742,15 @@ function catchClass(c) {
 }
 rebalanceByClass(CATCH, CATCH_CLASS_SHARE, catchClass);
 
+let nextCatch = null;  // set below, once CATCH is balanced
 function pickCatch() {
   let tot = 0; for (const c of CATCH) tot += c.weight;
   let r = Math.random() * tot;
   for (const c of CATCH) { r -= c.weight; if (r <= 0) return c; }
   return CATCH[0];
 }
+
+nextCatch = pickCatch();
 
 function fishHolderTransformAt(rect) {
   const bigW = fishImg.offsetWidth || (Math.min(window.innerWidth, window.innerHeight) * 0.54);
@@ -1692,7 +1765,9 @@ function reelIn(ringIndex) {
   const fr = fishingRings[ringIndex];
   if (!fr) return;
   fishingRings.splice(ringIndex, 1); // consume the bite
-  const caught = pickCatch();
+  // The catch is decided one reel ahead so its image is already fetched.
+  const caught = nextCatch;
+  nextCatch = pickCatch();
   const rect = {
     cx: lastMap.dx + fr.x * lastMap.scale,
     cy: lastMap.dy + fr.y * lastMap.scale,
@@ -1700,7 +1775,7 @@ function reelIn(ringIndex) {
   };
   fishHolding = { key: caught.key, name: caught.name, rect };
   playCatchSound();
-  fishImg.src = "./assets/" + caught.key + ".png";
+  fishImg.src = hdUrl(caught.key);
   fishStage.hidden = false;
   requestAnimationFrame(() => {
     fishHolder.style.transition = "none";
