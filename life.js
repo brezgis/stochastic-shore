@@ -567,9 +567,15 @@ function updateCreatures(dt, t) {
       }
       // keep inside the band as the wavy shoreline shifts under them
       const e = edgeAt(c.y);
+      const freeX = c.x, freeY = c.y;
       c.x = clamp(c.x, e + c.prof.band[0], e + c.prof.band[1]);
       c.x = clamp(c.x, 8, W - 8);
       c.y = clamp(c.y, H * 0.06, H * 0.94);
+      // A target outside the band (a startled dart, or a step that cuts across a
+      // bend in the shoreline) can never be reached, and the critter would press
+      // against the band's edge forever. Give up the part it cannot reach.
+      if (c.x !== freeX) c.tx = c.x;
+      if (c.y !== freeY) c.ty = c.y;
 
       // swimmers (turtle/dolphin) leave a wake of ripples behind them
       if (c.prof.wake && c.state === 'roaming' && c.pauseLeft <= 0 && onWake) {
