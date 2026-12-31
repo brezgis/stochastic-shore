@@ -1,15 +1,33 @@
+<div align="center">
+
 # Stochastic Shore
 
 This is a small, drifting beach you can visit. It runs on your local clock, and the tide leaves things behind.
 
 **Visit it at [shore.brezgis.com](https://shore.brezgis.com).**
 
-![A sandpiper on the waterline, and a clicked shell offering to tune in to a radio station](docs/demo.webp)
+<img src="docs/demo.webp" alt="A sandpiper on the waterline, and a clicked shell offering to tune in to a radio station" width="100%">
 
-| | |
-|---|---|
-| ![Drawing a heart in the sand while a dolphin leaps offshore](docs/draw.webp) | ![A big clownfish coming up out of the water after a click](docs/fish.webp) |
-| You can draw in the sand, and sometimes a dolphin comes by. | Click a ripple ring on the water to reel up a fish. |
+</div>
+
+<table>
+<tr>
+<td width="50%" align="center" valign="top">
+
+<img src="docs/draw.webp" alt="Drawing a heart in the sand while a dolphin leaps offshore" width="100%">
+
+You can draw in the sand, and sometimes a dolphin comes by.
+
+</td>
+<td width="50%" align="center" valign="top">
+
+<img src="docs/fish.webp" alt="A big clownfish coming up out of the water after a click" width="100%">
+
+Click a ripple ring on the water to reel up a fish.
+
+</td>
+</tr>
+</table>
 
 The sun rises around 6am and sets around 6pm, wherever you are. Shells, sea glass, coral, and the odd message
 in a bottle wash up along the wrack line and drift out again. Photoreal creatures wander the sand over a
