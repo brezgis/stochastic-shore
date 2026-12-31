@@ -1,42 +1,55 @@
 # Stochastic Shore
 
-A small, drifting beach you can visit. → **[shore.brezgis.com](https://shore.brezgis.com)**
+This is a small, drifting beach you can visit. It runs on your local clock, and the tide leaves things behind.
 
-![The shore in midafternoon: a seagull and a sandpiper at the waterline, shells, a sea star, and coral strung along the wrack line, pixel surf glittering beyond.](docs/screenshot.png)
+**Visit it at [shore.brezgis.com](https://shore.brezgis.com).**
 
-The shore breathes with your real local clock — sunrise around 6am, dusk around 6pm — and the tide leaves things behind. Shells, sea glass, coral, the odd message in a bottle wash up along the wrack line and drift out again. Photoreal creatures wander the sand over a pixel-animated sea: sandpipers dart, hermit crabs trundle, a sea turtle is rare, and a dolphin is rarer still.
+![A sandpiper on the waterline, and a clicked shell offering to tune in to a radio station](docs/demo.webp)
+
+| | |
+|---|---|
+| ![Drawing a heart in the sand while a dolphin leaps offshore](docs/draw.webp) | ![A big clownfish coming up out of the water after a click](docs/fish.webp) |
+| You can draw in the sand, and sometimes a dolphin comes by. | Click a ripple ring on the water to reel up a fish. |
+
+The sun rises around 6am and sets around 6pm, wherever you are. Shells, sea glass, coral, and the odd message
+in a bottle wash up along the wrack line and drift out again. Photoreal creatures wander the sand over a
+pixel-animated sea. Sandpipers dart, hermit crabs trundle, a sea turtle is rare, and a dolphin is rarer still.
 
 Almost everything is clickable.
 
-- **Shells** are radios. Pick one up and hold it to your ear to hear a live FM stream from somewhere in the world — freeform WFMU, college radio, classical, old-time sci-fi, a station in Mexico City. A different shell, a different signal.
-- **Crabs** quote ancient philosophy and poetry — Plato, Confucius, Laozi, Du Fu.
+- **Shells** are radios. Pick one up and hold it to your ear to hear a live FM stream from somewhere in the
+  world, such as freeform WFMU, college radio, classical, old-time sci-fi, or a station in Mexico City. A
+  different shell gives you a different signal.
+- **Crabs** quote ancient philosophy and poetry from Plato, Confucius, Laozi, and Du Fu.
 - **Other wash-ups** offer small facts and stranger messages.
 - **Seagulls** do not appreciate being clicked.
 
-You can also **drag** shells, kelp, crabs, and the rest around the sand (drop them in the sea and they're gone), **draw in the sand** with a click-drag, and **go fishing**: click a ripple-ring on the water to reel up a fish — or, rarely, an octopus.
+You can also **drag** shells, kelp, crabs, and the rest around the sand, though anything you drop in the sea is
+gone. You can **draw in the sand** with a click-drag, and you can **go fishing** by clicking a ripple-ring on
+the water to reel up a fish or, rarely, an octopus. The button in the corner turns on ambient gulls and surf,
+which play separately from the radio.
 
-Turn the sound on in the corner for ambient gulls and surf (independent of the radio).
+## Run it
 
-## Running it
+It is a static site of plain HTML, Canvas 2D, and ES modules, with no build step.
 
-It's a static site — no build step. Serve the folder with anything:
-
-```
+```sh
+git clone https://github.com/brezgis/stochastic-shore.git
+cd stochastic-shore
 python3 -m http.server 8000
+# open http://localhost:8000
 ```
 
-Then open the printed URL. Everything is plain HTML, Canvas 2D, and ES modules.
+The PNGs in `assets/` are the master sprites. The page loads WebP versions of them from `assets/sm/` (canvas)
+and `assets/hd/` (zoom overlays). After you add or change a sprite, run `python3 tools/build_sprites.py`, which
+needs Pillow.
 
-Sprites: the PNGs in `assets/` are the masters; the page loads WebP derivatives
-from `assets/sm/` (canvas) and `assets/hd/` (zoom overlays). After adding or
-changing a sprite, run `python3 tools/build_sprites.py` (needs Pillow).
+## Credits and licence
 
-## Credits & licensing
-
-- **Code** is free to read and reuse under the [MIT License](LICENSE).
-- **Texts** are public-domain translations: Plato (Jowett), Confucius (Legge), Laozi (Legge), Marcus Aurelius (Long), and Du Fu (Witter Bynner, *The Jade Mountain*, 1929), via Project Gutenberg and Wikisource.
-- **Radio** is streamed live from public internet stations; all broadcasts belong to their respective stations.
-- **Sound effects** are from the [Freesound](https://freesound.org) community.
-- **Imagery** consists of third-party cut-out photographs used as placeholders.
+- The **code** is free to read and reuse under the [MIT License](LICENSE).
+- The **texts** are public-domain translations of Plato (Jowett), Confucius (Legge), Laozi (Legge), Marcus Aurelius (Long), and Du Fu (Witter Bynner, *The Jade Mountain*, 1929), via Project Gutenberg and Wikisource.
+- The **radio** is streamed live from public internet stations, and all broadcasts belong to their stations.
+- The **sound effects** are from the [Freesound](https://freesound.org) community.
+- The **imagery** consists of third-party cut-out photographs used as placeholders.
 
 If you are a rights-holder and would like a credit corrected or an asset removed, please open an issue.
